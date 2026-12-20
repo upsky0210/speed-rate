@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -25,11 +26,10 @@ OUT_DIR = ROOT / "public" / "voice"
 
 DEFAULT_MODEL = "gemini-3.8-flash-lite-tts"
 DEFAULT_VOICE = "Leda"  # Youthful, warm female voice
+DEFAULT_STYLE = "親切溫柔、口齒清晰、充滿鼓勵感的台灣年輕女老師語氣，自然流暢地對中小學生解說數學"
 
 
 def load_api_key() -> str:
-    if os.environ.get("GEMINI_API_KEY"):
-        return os.environ["GEMINI_API_KEY"].strip()
     for env_file in ENV_FILES:
         if env_file.exists():
             for line in env_file.read_text(encoding="utf-8").splitlines():
@@ -37,8 +37,10 @@ def load_api_key() -> str:
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, v = line.split("=", 1)
-                if k.strip() == "GEMINI_API_KEY":
+                if k.strip() == "GEMINI_API_KEY" and v.strip():
                     return v.strip().strip('"').strip("'")
+    if os.environ.get("GEMINI_API_KEY"):
+        return os.environ["GEMINI_API_KEY"].strip()
     raise RuntimeError("找不到 GEMINI_API_KEY，請確認 .env.local 設定。")
 
 
@@ -120,13 +122,18 @@ def extract_steps() -> list[dict]:
 
 def call_gemini_tts(api_key: str, model: str, voice: str, spoken_text: str) -> bytes:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    prompt = (
-        "請用親切溫柔、口齒清晰、充滿鼓勵感的台灣年輕女老師語氣，"
-        "自然流暢地朗讀以下給中小學生的數學解說台詞。只唸出台詞內容，不要多加其他字：\n"
-        f"{spoken_text}"
-    )
     payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
+        "contents": [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "text": spoken_text,
+                        "speechMetadata": {"style": DEFAULT_STYLE},
+                    }
+                ],
+            }
+        ],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
             "speechConfig": {
@@ -144,7 +151,7 @@ def call_gemini_tts(api_key: str, model: str, voice: str, spoken_text: str) -> b
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
 
     candidates = data.get("candidates") or []
@@ -190,21 +197,32 @@ def synthesize_one(api_key: str, model: str, voice: str, item: dict, force: bool
 
     spoken = to_speech(item["narration"])
     last_err = None
-    for attempt in range(4):
+    for attempt in range(6):
         try:
             pcm = call_gemini_tts(api_key, model, voice, spoken)
             pcm_to_mp3(pcm, out_path)
             size_kb = out_path.stat().st_size / 1024
+            time.sleep(1.0)
             return f"OK   {out_path.name} ({size_kb:.1f} KB)"
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", errors="ignore")
             last_err = f"HTTP {e.code}: {body[:200]}"
-            if e.code in (429, 500, 503):
-                time.sleep(2.5 * (attempt + 1))
+            if e.code == 429:
+                if "PerDay" in body or "per_day" in body:
+                    raise RuntimeError(f"每日額度已滿: {body[:300]}") from e
+                m = re.search(r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"', body)
+                wait_s = min(65.0, float(m.group(1)) + 2.0) if m else 20.0
+                print(f"  [retry {attempt+1}/6] {out_path.name} -> HTTP 429, sleep {wait_s:.0f}s", flush=True)
+                time.sleep(wait_s)
+                continue
+            print(f"  [retry {attempt+1}/6] {out_path.name} -> {last_err}", flush=True)
+            if e.code in (500, 503):
+                time.sleep(5.0 * (attempt + 1))
                 continue
             raise RuntimeError(last_err) from e
         except Exception as e:
             last_err = str(e)
+            print(f"  [retry {attempt+1}/6] {out_path.name} -> {last_err}", flush=True)
             time.sleep(2.0 * (attempt + 1))
     raise RuntimeError(f"失敗 {out_path.name}: {last_err}")
 
@@ -218,6 +236,7 @@ def main() -> int:
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
 
+    socket.setdefaulttimeout(35)
     api_key = load_api_key()
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     steps = extract_steps()
