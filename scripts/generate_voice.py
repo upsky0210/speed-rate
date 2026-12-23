@@ -120,7 +120,7 @@ def extract_steps() -> list[dict]:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def call_gemini_tts(api_key: str, model: str, voice: str, spoken_text: str) -> bytes:
+def call_gemini_tts(api_key: str, model: str, voice: str, spoken_text: str) -> tuple[bytes, str]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     payload = {
         "contents": [
@@ -159,32 +159,54 @@ def call_gemini_tts(api_key: str, model: str, voice: str, spoken_text: str) -> b
     for part in parts:
         inline = part.get("inlineData")
         if inline and inline.get("data"):
-            return base64.b64decode(inline["data"])
+            return base64.b64decode(inline["data"]), inline.get("mimeType", "")
     raise RuntimeError(f"Gemini TTS 回傳沒有音訊資料: {json.dumps(data, ensure_ascii=False)[:300]}")
 
 
-def pcm_to_mp3(pcm_bytes: bytes, out_path: Path) -> None:
+def audio_to_mp3(audio_bytes: bytes, mime_type: str, out_path: Path) -> None:
     tmp_path = out_path.with_suffix(".tmp.mp3")
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-loglevel",
-        "error",
-        "-f",
-        "s16le",
-        "-ar",
-        "24000",
-        "-ac",
-        "1",
-        "-i",
-        "pipe:0",
-        "-codec:a",
-        "libmp3lame",
-        "-b:a",
-        "48k",
-        str(tmp_path),
-    ]
-    proc = subprocess.run(cmd, input=pcm_bytes, capture_output=True)
+    is_wav = audio_bytes[:4] == b"RIFF" or "wav" in mime_type.lower()
+    if is_wav:
+        tmp_wav = out_path.with_suffix(".tmp.wav")
+        try:
+            tmp_wav.write_bytes(audio_bytes)
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(tmp_wav),
+                "-codec:a",
+                "libmp3lame",
+                "-b:a",
+                "48k",
+                str(tmp_path),
+            ]
+            proc = subprocess.run(cmd, capture_output=True)
+        finally:
+            tmp_wav.unlink(missing_ok=True)
+    else:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "s16le",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            "-codec:a",
+            "libmp3lame",
+            "-b:a",
+            "48k",
+            str(tmp_path),
+        ]
+        proc = subprocess.run(cmd, input=audio_bytes, capture_output=True)
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg 轉檔失敗: {proc.stderr.decode('utf-8', errors='ignore')}")
     tmp_path.replace(out_path)
@@ -199,8 +221,8 @@ def synthesize_one(api_key: str, model: str, voice: str, item: dict, force: bool
     last_err = None
     for attempt in range(6):
         try:
-            pcm = call_gemini_tts(api_key, model, voice, spoken)
-            pcm_to_mp3(pcm, out_path)
+            audio_bytes, mime_type = call_gemini_tts(api_key, model, voice, spoken)
+            audio_to_mp3(audio_bytes, mime_type, out_path)
             size_kb = out_path.stat().st_size / 1024
             time.sleep(1.0)
             return f"OK   {out_path.name} ({size_kb:.1f} KB)"
